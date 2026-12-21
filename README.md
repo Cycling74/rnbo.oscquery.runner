@@ -1017,6 +1017,68 @@ oscsend osc.udp://localhost:1234 /rnbo/cmd s '{"method": "db_backup", "id": "foo
 oscsend osc.udp://localhost:1234 /rnbo/cmd s '{"method": "db_restore", "id": "foo", "params": {"name": "foo.sqlite"}}'
 ```
 
+For optional per-destination filters, check for `listener_info` in
+`/rnbo/info/supported_cmds` first. Older versions can silently ignore the
+filters and forward everything. Send JSON strings to `/rnbo/cmd` over OSC
+or WebSocket. Use IPv4 and a port from 1 to 65535. Use a separate control
+connection for replies on `/rnbo/resp` if the destination excludes them.
+
+To omit instance MIDI output while keeping the rest of the OSC stream, send
+
+```json
+{"method":"listener_add","id":"no-midi","params":{"ip":"192.168.1.100","port":9000,"exclude":["/rnbo/inst/*/midi/out"]}}
+```
+
+To receive parameters and outports, including nested groups, and omit normalized values, send
+
+```json
+{"method":"listener_add","id":"controls","params":{"ip":"192.168.1.100","port":9001,"include":["/rnbo/inst/*/params/**","/rnbo/inst/*/messages/out/**"],"exclude":["/rnbo/inst/*/params/**/normalized"]}}
+```
+
+- Each pattern matches the entire case-sensitive outgoing path, including
+  mapped addresses outside `/rnbo`. A component `*` consumes one component,
+  and `**` consumes zero or more. Other components are literal. Regular
+  expressions and other OSC pattern operators have no special meaning.
+- Each array allows up to 32 absolute paths of up to 512 bytes and 64
+  components each. Empty components and embedded stars are invalid.
+- Supplying either array replaces both filters for that IP and port.
+  Any include suffices, exclusions win, and matches never duplicate a send.
+  Omitting `include` allows everything before exclusions. An empty `include`
+  silences the destination. An omitted or empty `exclude` excludes nothing.
+- Omitting both arrays creates an unfiltered listener or keeps an existing
+  listener's rules. This also applies to `/rnbo/listeners/add`. Sending only
+  `"exclude":[]` resets both filters. The list at `/rnbo/listeners/entries`
+  still contains `ip:port` strings.
+- Rules persist across restarts. Invalid stored rules leave the listener
+  inactive. Replace the rules or use `listener_del` with its IP and port.
+  Filters only affect that UDP destination. WebSocket traffic and local
+  mappings continue independently.
+
+Inspect a listener and then reset it with these separate requests.
+The inspection result includes `ip`, `port`, `active` and `filters`.
+A missing include in the filters object allows all addresses before exclusions.
+
+```json
+{"method":"listener_info","id":"inspect","params":{"ip":"192.168.1.100","port":9000}}
+```
+
+```json
+{"method":"listener_add","id":"reset","params":{"ip":"192.168.1.100","port":9000,"exclude":[]}}
+```
+
+#### Listener regression tests
+
+Configure the full runner with `-DRUNNER_BUILD_TESTS=ON` and run CTest.
+The standalone tests build also covers the matcher. On Unix the full build
+includes `listener_wire_test`, which compares OSC datagrams with the original
+OSSIA sender on loopback, including repeated MIDI events and mixed message
+lengths.
+
+On an isolated host with ports 1234 and 5678 free, run
+`node tests/listener-commands.mjs /path/to/rnbooscquery` with Node 22.13+
+to exercise UDP delivery and WebSocket control across restarts. The test
+starts its own runner with a temporary home and injects database failures.
+
 ### Packages
 
 Packages are simply tar files with a custom extension `.rnbopack`

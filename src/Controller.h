@@ -20,6 +20,7 @@
 #include "SetDirtyState.h"
 
 //forward declarations
+namespace runner { class ListenerProtocol; }
 namespace ossia {
 	namespace net {
 		class multiplex_protocol;
@@ -105,7 +106,7 @@ class Controller {
 		void updateDatafileStats();
 		void updateListenersList();
 		void restoreListeners();
-		void listenersAddProtocol(const std::string& ip, uint16_t port);
+		void installListener(const DB::Listener& listener, bool persist);
 
 		std::unordered_map<std::string, std::function<void(const std::string& method, const std::string& id, const RNBO::Json& params)>> mCommandHandlers;
 
@@ -259,7 +260,7 @@ class Controller {
 		boost::optional<std::chrono::time_point<std::chrono::steady_clock>> mProcessNext;
 
 		ossia::net::parameter_base * mListenersListParam = nullptr;
-		std::unordered_map<std::string, std::uintptr_t> mListenerProtocol; //map of host:port -> pointer so we can remove registrations
+		std::unordered_map<std::string, runner::ListenerProtocol*> mListenerProtocol; // owned by mProtocol
 
 		float mInstFadeInMs = 20.0f;
 		float mInstFadeOutMs = 20.0f;

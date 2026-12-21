@@ -872,6 +872,10 @@ FROM sets_connections
     db.exec("ALTER TABLE sets_connections_midi RENAME TO sets_connections");
   });
 
+  do_migration(25, [](SQLite::Database &db) {
+    db.exec("ALTER TABLE listeners ADD COLUMN filters TEXT");
+  });
+
   // turn on foreign_keys support
   mDB.exec("PRAGMA foreign_keys=on");
   // clean up a bit
@@ -2566,27 +2570,19 @@ void DB::setViewsCopy(const std::string &srcSetName,
   }
 }
 
-bool DB::listenerExists(const std::string &ip, uint16_t port) {
+void DB::listenersSave(const Listener &listener) {
   std::lock_guard<std::mutex> guard(mMutex);
-  SQLite::Statement query(
-      mDB, "SELECT COUNT(*) from listeners WHERE ip = ?1 AND port = ?2");
-  query.bind(1, ip);
-  query.bind(2, port);
-  if (query.executeStep()) {
-    int cnt = query.getColumn(0);
-    return cnt > 0;
-  }
-  return false;
-}
-
-bool DB::listenersAdd(const std::string &ip, uint16_t port) {
-  std::lock_guard<std::mutex> guard(mMutex);
-  SQLite::Statement query(
-      mDB, "INSERT OR IGNORE INTO listeners (ip, port) VALUES (?1, ?2)");
-  query.bind(1, ip);
-  query.bind(2, port);
-  query.exec();
-  return mDB.getChanges() != 0;
+  SQLite::Statement query(mDB,
+      "INSERT INTO listeners (ip, port, filters) VALUES (?1, ?2, ?3) "
+      "ON CONFLICT(ip, port) DO UPDATE SET filters = excluded.filters");
+  query.bind(1, listener.ip);
+  query.bind(2, listener.port);
+  if (listener.filters)
+    query.bind(3, *listener.filters);
+  else
+    query.bind(3);
+  if (query.exec() != 1)
+    throw std::runtime_error("listener write failed");
 }
 
 bool DB::listenersDel(const std::string &ip, uint16_t port) {
@@ -2604,18 +2600,17 @@ void DB::listenersClear() {
   mDB.exec("DELETE FROM listeners");
 }
 
-void DB::listeners(
-    std::function<void(const std::string &ip, uint16_t port)> func) {
+std::vector<DB::Listener> DB::listeners() {
   std::lock_guard<std::mutex> guard(mMutex);
-  SQLite::Statement query(mDB, "SELECT ip, port FROM listeners");
+  SQLite::Statement query(mDB, "SELECT ip, port, filters FROM listeners ORDER BY id");
+  std::vector<Listener> rows;
   while (query.executeStep()) {
-    const char *s = query.getColumn(0);
-    std::string ip(s);
-
-    int port = query.getColumn(1);
-
-    func(ip, static_cast<uint16_t>(port));
+    Listener row{query.getColumn(0).getString(), query.getColumn(1).getInt(), std::nullopt};
+    if (!query.isColumnNull(2))
+      row.filters = query.getColumn(2).getString();
+    rows.push_back(std::move(row));
   }
+  return rows;
 }
 
 RNBO::Json SetInstanceInfo::toJson() {
