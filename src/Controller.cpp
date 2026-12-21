@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <utility>
 #include <chrono>
+#include <charconv>
+#include <span>
 #include <iterator>  // for std::back_inserter
 #include <algorithm>
 #include <libbase64.h>
@@ -706,56 +708,71 @@ Controller::Controller(std::string server_name) {
 			n->set(ossia::net::description_attribute{}, "list of OSC listeners");
 		}
 
-		auto cmdBuilder = [](std::string method, const std::string& payload) -> std::string {
+		auto cmdBuilder = [](const std::string& method, const std::string& payload,
+		                     std::span<const ossia::value> filters = {}) -> std::string {
 			try {
-				//default ip to localhost, maybe override with message payload
-				std::string ip = "127.0.0.1";
-				int port = 0;
-				auto p = payload.find(":");
-				if (p != std::string::npos) {
-					ip =  payload.substr(0, p);
-					port = std::stoi(payload.substr(p + 1, std::string::npos));
-				} else {
-					port = std::stoi(payload);
-				}
-				RNBO::Json cmd = {
-					{"method", method},
-					{"id", "internal"},
-					{"params",
-						{
-							{"ip", ip},
-							{"port", port},
-						}
+				auto colon = payload.find(':');
+				auto ip = colon == std::string::npos ? "127.0.0.1" : payload.substr(0, colon);
+				auto first = payload.data() + (colon == std::string::npos ? 0 : colon + 1);
+				auto end = payload.data() + payload.size();
+				int port;
+				auto [ptr, ec] = std::from_chars(first, end, port);
+				if (ec != std::errc{} || ptr != end)
+					throw std::invalid_argument("expected [ip:]port");
+
+				RNBO::Json params = {{"ip", ip}, {"port", port}};
+				// Populate only the groups that have paths. An address alone
+				// preserves existing filters, and exclude alone starts from all.
+				std::string group = "include";
+				bool needsPath = false;
+				for (const auto& arg : filters) {
+					auto token = arg.target<std::string>();
+					if (!token)
+						throw std::invalid_argument("expected an OSC pattern or filter keyword");
+					if (*token == "include" || *token == "exclude") {
+						if (needsPath)
+							throw std::invalid_argument("empty listener filter group");
+						group = *token;
+						needsPath = true;
+					} else {
+						params[group].push_back(*token);
+						needsPath = false;
 					}
-				};
+				}
+				if (needsPath)
+					throw std::invalid_argument("empty listener filter group");
+
+				RNBO::Json cmd = {{"method", method}, {"id", "internal"}, {"params", std::move(params)}};
 				return cmd.dump();
-			} catch (...) {
+			} catch (const std::exception& e) {
+				std::cerr << "invalid " << method << " command: " << e.what() << std::endl;
+				return {};
 			}
-			std::cerr << "failed to make " + method + " command for " + payload << std::endl;
-			return {};
 		};
 
 		{
 			auto n = rep->create_child("add");
-			auto p = n->create_parameter(ossia::val_type::STRING);
+			auto p = n->create_parameter(ossia::val_type::LIST);
 			n->set(ossia::net::access_mode_attribute{}, ossia::access_mode::SET);
-			n->set(ossia::net::description_attribute{}, "add OSC UDP listener: \"[ip:]port\"");
+			n->set(ossia::net::description_attribute{},
+			       "add OSC UDP listener: [ip:]port [[include] path ...] [exclude path ...]");
 
 			p->add_callback([this, cmdBuilder](const ossia::value& v) {
-				std::string addr;
-				//address can be just a port or ip:port
-				//port can be int or string
-				if (v.get_type() == ossia::val_type::STRING) {
-					addr = v.get<std::string>();
-				} else if (v.get_type() == ossia::val_type::INT) {
-					addr = std::to_string(v.get<int>());
-				} else {
+				std::span<const ossia::value> args{&v, 1};
+				if (auto list = v.target<std::vector<ossia::value>>())
+					args = *list;
+				if (args.empty())
 					return;
-				}
-				auto cmd = cmdBuilder("listener_add", addr);
-				if (cmd.size()) {
+				std::string addr;
+				if (auto text = args.front().target<std::string>())
+					addr = *text;
+				else if (auto port = args.front().target<int>())
+					addr = std::to_string(*port);
+				else
+					return;
+				auto cmd = cmdBuilder("listener_add", addr, args.subspan(1));
+				if (!cmd.empty())
 					mCommandQueue.push(cmd);
-				}
 			});
 		}
 
@@ -917,7 +934,8 @@ Controller::Controller(std::string server_name) {
 			"patcherfilestore",
 			"devicereload",
 			"indexedpresets",
-			"listener_info"
+			"listener_info",
+			"listener_add-filters"
 		};
 
 		auto n = info->create_child("supported_cmds");

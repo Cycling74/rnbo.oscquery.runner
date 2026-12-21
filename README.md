@@ -1029,11 +1029,41 @@ To compare with individual sends, start the runner with `RNBO_OSC_BATCH=0`.
 Unset it and restart to restore batching. Other platforms always use the
 original OSSIA sender. No receiver changes or filters are required.
 
-For optional per-destination filters, check for `listener_info` in
-`/rnbo/info/supported_cmds` first. Older versions can silently ignore the
-filters and forward everything. Send JSON strings to `/rnbo/cmd` over OSC
-or WebSocket. Use IPv4 and a port from 1 to 65535. Use a separate control
-connection for replies on `/rnbo/resp` if the destination excludes them.
+#### Direct OSC filters
+
+Send `/rnbo/listeners/add` with the destination and each following word as
+a separate OSC argument. Use an IPv4 `ip:port` string or a local port
+(integer or string). Send each pattern and keyword as a string. Check for
+`listener_add-filters` in `/rnbo/info/supported_cmds` before using this
+syntax with older runners.
+
+To receive only instance MIDI output, omit the optional `include` keyword.
+
+```text
+/rnbo/listeners/add 192.168.1.100:9000 /rnbo/inst/*/midi/out
+```
+
+Each keyword starts a group of one or more patterns. The following examples
+exclude two paths, include two paths, and combine both groups, respectively.
+
+```text
+/rnbo/listeners/add 192.168.1.100:9000 exclude /rnbo/inst/*/midi/out /rnbo/resp
+/rnbo/listeners/add 192.168.1.100:9000 include /rnbo/inst/*/params/** /rnbo/inst/*/messages/out/**
+/rnbo/listeners/add 192.168.1.100:9000 /rnbo/inst/** /rnbo/jack/** exclude /rnbo/inst/*/midi/out /rnbo/inst/*/params/**/normalized
+```
+
+Each call with patterns replaces the previous rules. Exclusions take
+precedence. Sending just the destination preserves any existing rules.
+Use `/**` as the only pattern to receive all paths again. Empty groups and
+invalid patterns leave the existing rules unchanged.
+
+#### JSON listener commands
+
+Check for `listener_info` in `/rnbo/info/supported_cmds` first. Older versions
+can silently ignore the filters and forward everything. Send JSON strings
+to `/rnbo/cmd` over OSC or WebSocket. Use IPv4 and a port from 1 to 65535.
+Use a separate control connection for replies on `/rnbo/resp` if the
+destination excludes them.
 
 To omit instance MIDI output while keeping the rest of the OSC stream, send
 

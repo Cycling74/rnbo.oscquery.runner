@@ -65,7 +65,18 @@ function oscString(text) {
     return Buffer.concat([bytes, Buffer.alloc(4 - bytes.length % 4)])
 }
 
-async function command(method, extra = {}, fail = false) {
+function sendOsc(address, ...args) {
+    const types = args.map(arg => typeof arg === 'number' ? 'i' : 's').join('')
+    const fields = args.map(arg => {
+        if (typeof arg === 'string') return oscString(arg)
+        const buf = Buffer.alloc(4)
+        buf.writeInt32BE(arg)
+        return buf
+    })
+    udp.send(Buffer.concat([oscString(address), oscString(',' + types), ...fields]), 1234, '127.0.0.1')
+}
+
+async function command(method, extra = {}, fail = false, viaUdp = false) {
     const id = String(++seq)
     const data = JSON.stringify({ id, method, params: { ...destination, ...extra } })
     const response = new Promise((resolve, reject) => {
@@ -80,10 +91,63 @@ async function command(method, extra = {}, fail = false) {
             resolve(message)
         }
     })
-    ws.send(Buffer.concat(['/rnbo/cmd', ',s', data].map(oscString)))
+    if (viaUdp) sendOsc('/rnbo/cmd', data)
+    else ws.send(Buffer.concat(['/rnbo/cmd', ',s', data].map(oscString)))
     const reply = await response
     assert.equal(!!reply.error, fail, JSON.stringify(reply))
     return reply.result
+}
+
+async function directAdd(expected, ...args) {
+    sendOsc('/rnbo/listeners/add', ...args)
+    // Queue the inspection behind the add on the same UDP socket. The
+    // WebSocket gets the response even if the listener excludes /rnbo/resp.
+    const info = await command('listener_info', {}, false, true)
+    assert.equal(info.active, true)
+    assert.deepEqual(info.filters, expected, JSON.stringify(args))
+}
+
+async function testDirectAdd() {
+    const supported = await fetch('http://127.0.0.1:5678/rnbo/info/supported_cmds?VALUE')
+    assert.ok((await supported.json()).VALUE.flat().includes('listener_add-filters'))
+    const addr = destination.ip + ':' + destination.port
+    const midi = '/rnbo/inst/*/midi/out'
+    const params = '/rnbo/inst/*/params/**'
+    const normalized = params + '/normalized'
+    const onlyMidi = {include:[midi]}
+    const both = {include:[midi, params]}
+    const omitted = {exclude:[midi, normalized]}
+
+    for (const target of [addr, String(destination.port), destination.port]) {
+        await directAdd({}, target)
+        await command('listener_del')
+    }
+    await directAdd(onlyMidi, addr, midi)
+    await directAdd(both, addr, midi, params)
+    await directAdd(omitted, destination.port, 'exclude', midi, normalized)
+    await directAdd(both, addr, 'include', midi, params)
+    await directAdd({...both, ...omitted}, addr, midi, params, 'exclude', midi, normalized)
+    await directAdd({include:[midi], exclude:[normalized]}, addr, 'exclude', normalized, 'include', midi)
+    await directAdd(onlyMidi, addr, midi)
+    for (const invalid of [['include'], ['exclude', 'include', midi], [params, 'exclude'],
+        [midi, 1], ['exclude', '/bad*'], ['unknown', params]]) {
+        await directAdd(onlyMidi, addr, ...invalid)
+    }
+    await directAdd(onlyMidi, addr)
+    await directAdd(onlyMidi, String(destination.port))
+    await directAdd(onlyMidi, destination.port)
+
+    packets.length = 0
+    const rules = {include:['/rnbo/listeners/**', '/rnbo/resp'], exclude:['/rnbo/resp', midi]}
+    await directAdd(rules, addr, 'include', ...rules.include, 'exclude', ...rules.exclude)
+    await sleep(50)
+    assert.ok(packets.includes('/rnbo/listeners/entries'))
+    assert.ok(!packets.includes('/rnbo/resp'))
+    await stop()
+    await start()
+    assert.deepEqual((await command('listener_info')).filters, rules)
+    await directAdd({include:['/**']}, addr, '/**')
+    await command('listener_del')
 }
 
 try {
@@ -133,6 +197,7 @@ try {
     await command('listener_add')
     await command('listener_clear', {ip:"0", port:0})
     await command('listener_info', {}, true)
+    await testDirectAdd()
     console.log('Listener command and restart tests passed')
 } finally {
     await stop()
