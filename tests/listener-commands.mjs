@@ -104,6 +104,7 @@ async function directAdd(expected, ...args) {
     // WebSocket gets the response even if the listener excludes /rnbo/resp.
     const info = await command('listener_info', {}, false, true)
     assert.equal(info.active, true)
+    assert.equal(info.send_failures, 0)
     assert.deepEqual(info.filters, expected, JSON.stringify(args))
 }
 

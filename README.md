@@ -1097,7 +1097,7 @@ To receive parameters and outports, including nested groups, and omit normalized
   mappings continue independently.
 
 Inspect a listener and then reset it with these separate requests.
-The inspection result includes `ip`, `port`, `active` and `filters`.
+The inspection result includes `ip`, `port`, `active`, `filters` and `send_failures`.
 A missing include in the filters object allows all addresses before exclusions.
 
 ```json
@@ -1107,6 +1107,19 @@ A missing include in the filters object allows all addresses before exclusions.
 ```json
 {"method":"listener_add","id":"reset","params":{"ip":"192.168.1.100","port":9000,"exclude":[]}}
 ```
+
+#### Listener send errors
+
+The runner checks for local UDP send errors once a second. It writes a
+summary to stderr with the destination, new failures, total failures and
+latest socket error. Each listener can emit at most one summary every
+30 seconds. Listeners with no new errors produce no output. A failed Linux
+`sendmmsg` call is reported separately because the individual retries can succeed.
+
+The `send_failures` field in `listener_info` counts datagrams that failed
+to send, including failed retries. It survives filter changes and resets when
+the listener is removed or the runner restarts. `active` means registered.
+UDP cannot confirm that the receiver is listening or that a packet arrived.
 
 #### Listener regression tests
 

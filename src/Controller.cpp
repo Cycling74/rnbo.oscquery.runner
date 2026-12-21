@@ -3097,6 +3097,12 @@ bool Controller::processEvents() {
 			return true;
 		}
 
+		if (now >= mNextListenerErrorCheck) {
+			mNextListenerErrorCheck = now + std::chrono::seconds(1);
+			for (auto& [key, listener] : mListenerProtocol)
+				listener->sendErrors().report(std::cerr, key, now);
+		}
+
 		processCommands();
 
 		auto handleConnectionChange = [this](ConnectionChange) {
@@ -4774,7 +4780,9 @@ void Controller::registerCommands() {
 					if (found == rows.end()) throw std::runtime_error("unknown listener");
 					result["ip"] = listener.ip;
 					result["port"] = listener.port;
-					result["active"] = mListenerProtocol.contains(key);
+					auto active = mListenerProtocol.find(key);
+					result["active"] = active != mListenerProtocol.end();
+					result["send_failures"] = active == mListenerProtocol.end() ? 0 : active->second->sendErrors().sendFailures();
 					result["filters"] = found->filters ? RNBO::Json::parse(*found->filters, nullptr, false) : RNBO::Json::object();
 					if (result["filters"].is_discarded()) result["filters"] = nullptr;
 					reportCommandResult(id, result);

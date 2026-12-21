@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ListenerFilter.h"
+#include "ListenerSendErrors.h"
 #include <boost/system/system_error.hpp>
 #include <ossia/network/base/protocol.hpp>
 #include <ossia/network/base/parameter_data.hpp>
@@ -16,13 +17,14 @@ class ListenerProtocol final : public ossia::net::protocol_base {
 	using Parameter = ossia::net::parameter_base;
 	using Raw = ossia::net::full_parameter_data;
 	std::unique_ptr<protocol_base> udp;
+	std::shared_ptr<ListenerSendErrors> errors;
 	std::shared_ptr<ListenerFilter> filter;
 
 	template <typename Send> bool transmit(Send send) {
 		try {
 			return send();
-		} catch (const boost::system::system_error&) {
-			// A socket failure must not interrupt the other multiplex destinations.
+		} catch (const boost::system::system_error& e) {
+			errors->sendFailed(e.code());
 			return false;
 		}
 	}
@@ -45,12 +47,15 @@ class ListenerProtocol final : public ossia::net::protocol_base {
 	}
 
   public:
-	explicit ListenerProtocol(std::unique_ptr<protocol_base> protocol)
-	    : protocol_base(SupportsMultiplex), udp(std::move(protocol)),
+	explicit ListenerProtocol(std::unique_ptr<protocol_base> protocol,
+	                          std::shared_ptr<ListenerSendErrors> failures = std::make_shared<ListenerSendErrors>())
+	    : protocol_base(SupportsMultiplex), udp(std::move(protocol)), errors(std::move(failures)),
 	      filter(std::make_shared<ListenerFilter>(nlohmann::json{{"include", nlohmann::json::array()}})) {
 		if (!udp)
 			throw std::runtime_error("failed to create OSC listener");
 	}
+
+	ListenerSendErrors& sendErrors() { return *errors; }
 
 	void publish(std::shared_ptr<ListenerFilter> rules) noexcept {
 		if (rules->unfiltered())

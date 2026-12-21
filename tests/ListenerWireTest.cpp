@@ -8,6 +8,8 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <unistd.h>
+#include <chrono>
+#include <sstream>
 #include <thread>
 
 using namespace ossia::net;
@@ -61,12 +63,51 @@ struct Receiver {
 	}
 };
 
+static void testSendWarnings() {
+	using namespace std::chrono_literals;
+	const auto start = std::chrono::steady_clock::time_point{};
+	const std::string peer = "127.0.0.1:9000";
+	std::ostringstream log;
+	ListenerProtocol listener(std::make_unique<BrokenSocket>());
+	listener.publish(std::make_shared<ListenerFilter>(Json::object()));
+	auto& errors = listener.sendErrors();
+	errors.report(log, peer, start);
+	check(log.str().empty());
+
+	check(!listener.push_raw({"/first", 1}));
+	errors.report(log, peer, start);
+	auto first = log.str();
+	check(first.find(peer) != std::string::npos && first.find("failed sends=1 (total=1)") != std::string::npos);
+	check(first.find("last error=") != std::string::npos && first.find('\n') == first.size() - 1);
+
+	for (int n = 0; n < 1000; ++n)
+		check(!listener.push_raw({"/more", n}));
+	check(errors.sendFailures() == 1001);
+	errors.report(log, peer, start + 29s);
+	check(log.str() == first);
+	errors.report(log, peer, start + 30s);
+	auto second = log.str();
+	check(second.find("failed sends=1000 (total=1001)") != std::string::npos);
+	errors.report(log, peer, start + 60s);
+	check(log.str() == second); // No new failures.
+
+	// Exercise the actual socket writer. A closed descriptor must not
+	// throw into OSSIA's encoder, which could log or retry each write.
+	boost::asio::io_context ctx;
+	listener_udp::ImmediateSocket socket(boost::asio::ip::address_v4::loopback(), 9001, ctx);
+	socket.write("a", 1);
+	check(socket.errors->sendFailures() == 1);
+	socket.errors->report(log, "127.0.0.1:9001", start);
+	check(log.str().find("127.0.0.1:9001") != std::string::npos);
+}
+
 #ifdef __linux__
 static void testBatchErrors() {
 	// Partial success, interrupt, one failed datagram, successful suffix.
 	std::vector<size_t> offsets, fallback;
+	ListenerSendErrors errors;
 	listener_udp::submit(
-	    6,
+	    6, errors,
 	    [&](size_t offset, size_t remaining) {
 		    check(offset + remaining == 6);
 		    offsets.push_back(offset);
@@ -85,24 +126,34 @@ static void testBatchErrors() {
 	    [&](size_t i) { fallback.push_back(i); });
 	check(offsets == std::vector<size_t>({0, 2, 2, 3}) && fallback == std::vector<size_t>({2}));
 
+	// A successful fallback is a batch error, not a failed datagram.
+	std::ostringstream log;
+	errors.report(log, "127.0.0.1:9000", {});
+	check(errors.sendFailures() == 0);
+	check(log.str().find("sendmmsg errors=1 ") != std::string::npos);
+	check(log.str().find("failed sends=") == std::string::npos);
+
 	// Both writes to a closed descriptor fail. Reopening it must allow
 	// later sends without retransmitting the failed batch.
 	Receiver rx;
 	boost::asio::io_context ctx;
-	udp_send_socket socket(boost::asio::ip::address_v4::loopback(), rx.port, ctx);
+	listener_udp::ImmediateSocket socket(boost::asio::ip::address_v4::loopback(), rx.port, ctx);
 	auto queue = std::make_shared<listener_udp::Queue>(socket);
 	{
 		listener_udp::Drain drain;
 		queue->write("a", 1);
 		queue->write("b", 1);
 	}
+	check(socket.errors->sendFailures() == 2);
 	socket.connect();
 	queue->write("c", 1);
 	check(rx.read() == "c" && !rx.ready());
+	check(socket.errors->sendFailures() == 2);
 }
 #endif
 
 int main() {
+	testSendWarnings();
 #ifdef __linux__
 	testBatchErrors();
 #endif
@@ -180,7 +231,14 @@ int main() {
 	first->publish(std::make_shared<ListenerFilter>(Json::object()));
 	check(!mux->push_raw({"/mapped", 2}));
 	check(a.read().starts_with("/mapped"));
+	check(broken->sendErrors().sendFailures() == 2);
+	check(first->sendErrors().sendFailures() == 0);
 	mux->stop_expose_to(*broken);
+	// Exercise the encoder and the actual UDP writer together. A payload
+	// larger than an IPv4 datagram should fail exactly once.
+	first->push_raw({"/oversize", std::string(66000, 'x')});
+	check(first->sendErrors().sendFailures() == 1);
+	check(!a.ready());
 	auto inner = protocol(b);
 	auto* origin = inner.get();
 	auto second = new ListenerProtocol(std::move(inner));

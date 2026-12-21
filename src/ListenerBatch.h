@@ -1,22 +1,43 @@
 #pragma once
 
-#ifdef __linux__
+#include "ListenerSendErrors.h"
 #include <ossia/network/sockets/udp_socket.hpp>
-#include <boost/container/small_vector.hpp>
 #include <sys/socket.h>
+#include <cerrno>
+#include <memory>
+#ifdef __linux__
+#include <boost/container/small_vector.hpp>
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cstring>
-#include <memory>
 #include <mutex>
+#endif
 
 namespace runner::listener_udp {
 
+// OSSIA catches writer exceptions internally and can log or retry them.
+// Handle errors at the socket so every failed datagram is counted once.
+struct ImmediateSocket : ossia::net::udp_send_socket {
+	using udp_send_socket::udp_send_socket;
+	const std::shared_ptr<ListenerSendErrors> errors = std::make_shared<ListenerSendErrors>();
+
+	void write(const char* bytes, size_t n) noexcept {
+		// Use the same native socket as sendmmsg. Constructing Asio buffers
+		// here can conflict with libossia's buffer debug ABI on macOS.
+		ssize_t written;
+		do {
+			written = ::sendto(m_socket.native_handle(), bytes, n, 0, m_endpoint.data(), m_endpoint.size());
+		} while (written < 0 && errno == EINTR);
+		if (written < 0)
+			errors->sendFailed({errno, boost::system::system_category()});
+	}
+};
+
+#ifdef __linux__
 // A partial sendmmsg result commits a prefix. Never resubmit that prefix.
 // If the next datagram fails, try it individually and continue with the rest.
 template <typename Many, typename One>
-void submit(size_t count, Many many, One one) {
+void submit(size_t count, ListenerSendErrors& errors, Many many, One one) {
 	size_t offset = 0;
 	while (offset < count) {
 		auto remaining = count - offset;
@@ -27,8 +48,11 @@ void submit(size_t count, Many many, One one) {
 		int sent = many(offset, remaining);
 		if (sent > 0)
 			offset += sent;
-		else if (sent == 0 || errno != EINTR)
+		else if (sent == 0 || errno != EINTR) {
+			if (sent < 0)
+				errors.batchFailed(errno);
 			one(offset++);
+		}
 	}
 }
 
@@ -56,25 +80,22 @@ class Queue : public std::enable_shared_from_this<Queue> {
 	std::array<mmsghdr, capacity> messages{};
 	size_t count = 0;
 	std::mutex mutex;
-	ossia::net::udp_send_socket& udp;
+	ImmediateSocket& udp;
 
 	void flushLocked() noexcept {
 		if (!count)
 			return;
 		submit(
-		    count,
+		    count, *udp.errors,
 		    [&](size_t offset, size_t remaining) {
 			    return ::sendmmsg(udp.m_socket.native_handle(), messages.data() + offset, remaining, 0);
 		    },
-		    [&](size_t i) {
-			    boost::system::error_code ec;
-			    udp.m_socket.send_to(boost::asio::buffer(data[i].data(), buffers[i].iov_len), udp.m_endpoint, 0, ec);
-		    });
+		    [&](size_t i) { udp.write(data[i].data(), buffers[i].iov_len); });
 		count = 0;
 	}
 
   public:
-	explicit Queue(ossia::net::udp_send_socket& socket) : udp(socket) {
+	explicit Queue(ImmediateSocket& socket) : udp(socket) {
 		for (size_t i = 0; i < capacity; ++i) {
 			buffers[i].iov_base = data[i].data();
 			auto& hdr = messages[i].msg_hdr;
@@ -118,12 +139,12 @@ inline Drain::~Drain() {
 
 // OSSIA owns the socket. Flush before its destruction so a later scope
 // exit sees an empty queue and never touches the retired socket.
-struct SendSocket : ossia::net::udp_send_socket {
-	using udp_send_socket::udp_send_socket;
+struct SendSocket : ImmediateSocket {
+	using ImmediateSocket::ImmediateSocket;
 	std::shared_ptr<Queue> queue = std::make_shared<Queue>(*this);
 	void write(const char* bytes, size_t n) { queue->write(bytes, n); }
 	~SendSocket() { queue->flush(); }
 };
 
-} // namespace runner::listener_udp
 #endif
+} // namespace runner::listener_udp

@@ -260,6 +260,7 @@ class Controller {
 		boost::optional<std::chrono::time_point<std::chrono::steady_clock>> mProcessNext;
 
 		ossia::net::parameter_base * mListenersListParam = nullptr;
+		std::chrono::steady_clock::time_point mNextListenerErrorCheck{};
 		std::unordered_map<std::string, runner::ListenerProtocol*> mListenerProtocol; // owned by mProtocol
 
 		float mInstFadeInMs = 20.0f;
