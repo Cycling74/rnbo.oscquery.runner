@@ -1,4 +1,5 @@
 #include "EventHandler.h"
+#include "ListenerBatch.h"
 
 EventHandler::EventHandler(
 		ParameterEventCallback paramCallback,
@@ -24,6 +25,9 @@ EventHandler::EventHandler(
 }
 
 void EventHandler::processEvents() {
+#ifdef __linux__
+	runner::listener_udp::Drain drain;
+#endif
 	drainEvents();
 }
 

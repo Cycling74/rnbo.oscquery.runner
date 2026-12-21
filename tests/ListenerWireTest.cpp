@@ -61,7 +61,51 @@ struct Receiver {
 	}
 };
 
+#ifdef __linux__
+static void testBatchErrors() {
+	// Partial success, interrupt, one failed datagram, successful suffix.
+	std::vector<size_t> offsets, fallback;
+	listener_udp::submit(
+	    6,
+	    [&](size_t offset, size_t remaining) {
+		    check(offset + remaining == 6);
+		    offsets.push_back(offset);
+		    if (offsets.size() == 1)
+			    return 2;
+		    if (offsets.size() == 2) {
+			    errno = EINTR;
+			    return -1;
+		    }
+		    if (offsets.size() == 3) {
+			    errno = EIO;
+			    return -1;
+		    }
+		    return static_cast<int>(remaining);
+	    },
+	    [&](size_t i) { fallback.push_back(i); });
+	check(offsets == std::vector<size_t>({0, 2, 2, 3}) && fallback == std::vector<size_t>({2}));
+
+	// Both writes to a closed descriptor fail. Reopening it must allow
+	// later sends without retransmitting the failed batch.
+	Receiver rx;
+	boost::asio::io_context ctx;
+	udp_send_socket socket(boost::asio::ip::address_v4::loopback(), rx.port, ctx);
+	auto queue = std::make_shared<listener_udp::Queue>(socket);
+	{
+		listener_udp::Drain drain;
+		queue->write("a", 1);
+		queue->write("b", 1);
+	}
+	socket.connect();
+	queue->write("c", 1);
+	check(rx.read() == "c" && !rx.ready());
+}
+#endif
+
 int main() {
+#ifdef __linux__
+	testBatchErrors();
+#endif
 	auto ctx = create_network_context();
 	auto mux = new multiplex_protocol;
 	generic_device device(std::unique_ptr<protocol_base>(mux), "rnbo");
@@ -102,6 +146,9 @@ int main() {
 		              {{144, note, 100}, {144, note, 100}, {248}, {192, note}, {128, note, 0}, {248}});
 	}
 	auto burst = [&](parameter_base* midi, bool legacy) {
+#ifdef __linux__
+		listener_udp::Drain drain;
+#endif
 		for (const auto& event : events) {
 			if (legacy) {
 				std::vector<ossia::value> bytes;
@@ -164,6 +211,20 @@ int main() {
 	auto allow = std::make_shared<ListenerFilter>(only);
 	auto deny = std::make_shared<ListenerFilter>(exclude);
 	second->publish(deny);
+#ifdef __linux__
+	try {
+		listener_udp::Drain drain;
+		mux->push_raw({"/start", 1});
+		mux->push_raw({"/rnbo/inst/0/midi/out", 2});
+		mux->push_raw({"/end", 3});
+		throw std::logic_error("end drain early");
+	} catch (const std::logic_error&) {
+	}
+	check(a.read() == b.read());
+	check(a.read().starts_with("/rnbo/inst/0/midi/out"));
+	check(a.read() == b.read());
+	check(!a.ready() && !b.ready());
+#endif
 	std::thread edits([&] {
 		for (int i = 0; i < 10000; ++i)
 			second->publish(i % 2 ? allow : deny);
@@ -182,5 +243,36 @@ int main() {
 		check(packet == a.read() && packet == b.read());
 	check(!a.ready() && !b.ready());
 	mux->stop_expose_to(*second);
+#ifdef __linux__
+	// Check the capacity boundary, oversized direct sends, other threads
+	// and removal before scope exit with the actual OSSIA sender.
+	{
+		listener_udp::Drain drain;
+		for (int i = 0; i < 25; ++i)
+			mux->push_raw({"/count", i});
+		for (int i = 0; i < 24; ++i) {
+			auto packet = a.read();
+			check(packet.starts_with("/count") && packet.back() == i);
+		}
+		auto setting = std::getenv("RNBO_OSC_BATCH");
+		if (!setting || std::string_view(setting) != "0")
+			check(!a.ready(0));
+		mux->push_raw({"/large", std::string(800, 'x')});
+		auto tail = a.read();
+		check(tail.starts_with("/count") && tail.back() == 24);
+		auto large = a.read();
+		check(large.starts_with("/large") && large.find(std::string(800, 'x')) != std::string::npos);
+
+		mux->push_raw({"/queued", 1});
+		std::thread sender([&] { mux->push_raw({"/immediate", 2}); });
+		sender.join();
+		check(a.read().starts_with("/queued") && a.read().starts_with("/immediate"));
+		mux->push_raw({"/remove", 3});
+		mux->stop_expose_to(*first);
+		check(a.read().starts_with("/remove"));
+	}
+	check(!a.ready());
+#else
 	mux->stop_expose_to(*first);
+#endif
 }

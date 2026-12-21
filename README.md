@@ -1017,6 +1017,18 @@ oscsend osc.udp://localhost:1234 /rnbo/cmd s '{"method": "db_backup", "id": "foo
 oscsend osc.udp://localhost:1234 /rnbo/cmd s '{"method": "db_restore", "id": "foo", "params": {"name": "foo.sqlite"}}'
 ```
 
+On Linux the runner batches UDP writes by default while draining queued RNBO
+events. Each listener sends up to 24 separate datagrams per system call.
+The runner flushes any remaining messages at the end of the drain, without
+waiting for another event or a timer. Messages larger than 512 bytes and
+messages outside the drain go out immediately after any pending writes.
+OSC encoding, repeated events, sender order and packet boundaries are
+preserved. UDP delivery remains best effort.
+
+To compare with individual sends, start the runner with `RNBO_OSC_BATCH=0`.
+Unset it and restart to restore batching. Other platforms always use the
+original OSSIA sender. No receiver changes or filters are required.
+
 For optional per-destination filters, check for `listener_info` in
 `/rnbo/info/supported_cmds` first. Older versions can silently ignore the
 filters and forward everything. Send JSON strings to `/rnbo/cmd` over OSC
@@ -1072,7 +1084,7 @@ Configure the full runner with `-DRUNNER_BUILD_TESTS=ON` and run CTest.
 The standalone tests build also covers the matcher. On Unix the full build
 includes `listener_wire_test`, which compares OSC datagrams with the original
 OSSIA sender on loopback, including repeated MIDI events and mixed message
-lengths.
+lengths. Linux runs this test with batching enabled and disabled.
 
 On an isolated host with ports 1234 and 5678 free, run
 `node tests/listener-commands.mjs /path/to/rnbooscquery` with Node 22.13+
