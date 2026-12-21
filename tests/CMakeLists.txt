@@ -36,3 +36,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
         endif()
     endforeach()
 endif()
+
+add_executable(listener_filter_test ListenerFilterTest.cpp)
+target_include_directories(listener_filter_test PRIVATE ../src "${RNBO_DIR}/src/3rdparty")
+add_test(NAME listener_filter COMMAND listener_filter_test)
