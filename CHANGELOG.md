@@ -1,6 +1,7 @@
 # RNBO Runner Changes
 
 * *current*
+    * buffer saves are much faster: the copy out of the audio thread now runs every process callback and scales with spare DSP time, backing off under load and after xruns. Save requests are no longer dropped when the request queue is full, and two saves of the same buffer no longer share one callback. See [issue 21](https://github.com/Cycling74/rnbo.oscquery.runner/issues/21)
     * improved OSC listener performance under heavy MIDI traffic. Added per-listener `include` and `exclude` filters and rate-limited warnings for send failures.
     * bugfix: recordings and dataref saves now fall back to copy-and-delete when temporary storage and the destination are on different filesystems. Audio saves use unique temporary names and check writes and close the file before moving it.
     * changed the default `temp_dir` to `~/.cache/rnbooscquery/tmp`, replacing the `/tmp`/`TMPDIR` default. Explicit `temp_dir` overrides remain supported. The default directory is cleaned on server startup when no other runner is using it; custom directories are left untouched.

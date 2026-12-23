@@ -4,6 +4,7 @@
 #include <memory>
 #include <vector>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <set>
 #include <ossia-cpp/ossia-cpp98.hpp>
@@ -454,7 +455,10 @@ class InstanceAudioJack : public InstanceAudio {
 
 		virtual void processEvents() override;
 
+		virtual std::chrono::nanoseconds spareProcessTime() override;
+
 		void process(jack_nframes_t frames);
+		void xrun();
 		//callback that gets called with jack adds or removes client ports
 		void jackPortRegistration(jack_port_id_t id, int reg);
 
@@ -517,4 +521,9 @@ class InstanceAudioJack : public InstanceAudio {
 
 		std::unordered_map<jack_port_t *, ossia::net::parameter_base *> mPortParamMap;
 		std::function<void()> mConfigChangeCallback = nullptr;
+
+		//spareProcessTime: xruns come in on a JACK notification thread, the rest is main thread only
+		std::atomic<int> mXRunCount = 0;
+		int mXRunCountLast = 0;
+		std::chrono::steady_clock::time_point mSpareBackoffUntil{};
 };

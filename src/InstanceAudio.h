@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <atomic>
+#include <chrono>
 #include "RNBO.h"
 
 enum class AudioState {
@@ -37,6 +38,10 @@ class InstanceAudio {
 		virtual void registerConfigChangeCallback(std::function<void()> cb) { };
 
 		virtual size_t bufferSize() = 0;
+
+		//called by the instance, in the main thread: how much time, per process callback, the audio
+		//thread can spare right now for work that isn't DSP, e.g. copying buffer data out for a save
+		virtual std::chrono::nanoseconds spareProcessTime() { return std::chrono::nanoseconds::zero(); }
 
 		int8_t midiInputChannel() {
 			return mMIDIInputChannel;

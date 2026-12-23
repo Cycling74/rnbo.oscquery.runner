@@ -27,6 +27,12 @@ using RNBO::ReleaseRefCallback;
 
 const unsigned int DataLoadWorkers = 4;
 
+//a capture copies out of the audio thread in blocks, checking its time budget between them
+const size_t DataCaptureBlockBytes = 16 * 1024;
+//cap on what one process callback copies however much time there is: a large copy pushes the
+//patcher's own data out of the CPU cache
+const size_t DataCaptureMaxBytesPerCallback = 256 * 1024;
+
 namespace {
 	std::string shm_name(std::string type_name, unsigned int channels, unsigned int samplerate);
 }
@@ -198,6 +204,9 @@ struct DataCaptureData {
 
 	std::vector<char> data;
 	size_t bytesread = 0;
+
+	//main thread only
+	DataCaptureCallback callback;
 };
 
 
@@ -515,45 +524,67 @@ void RunnerExternalDataHandler::processBeginCallback(DataRefIndex numRefs, Const
 
 void RunnerExternalDataHandler::processEndCallback(DataRefIndex numRefs, ConstRefList refList)
 {
-	std::shared_ptr<DataCaptureData> req;
-	while (mDataRequest.try_dequeue(req)) {
-		bool found = false;
-		for (DataRefIndex i = 0; i < numRefs; i++) {
-			auto ref = refList[i];
-			if (std::strcmp(ref->getMemoryId(), req->datarefId.c_str()) == 0) {
-				found = true;
-				switch (req->state) {
-					case DataCaptureState::Read:
-						if (req->srcData == ref->getData() && req->data.size() == req->sizeinbytes && req->datatype == ref->getType()) {
-							size_t offset = req->bytesread;
-							size_t read = std::min(mChunkBytes, req->data.size() - offset);
-							std::memcpy(req->data.data() + offset, ref->getData() + offset, read);
-							req->bytesread += read;
-							break;
-						} else {
-							//data changed
-							req->state = DataCaptureState::GetInfo;
-						}
-						//INTENTIONAL drop into next case
-					case DataCaptureState::GetInfo:
-						req->sizeinbytes = ref->getSizeInBytes();
-						req->datatype = ref->getType();
-						req->srcData = ref->getData();
-						break;
-					case DataCaptureState::Error:
-						break;
-				}
-			}
-		}
-
-		if (!found) {
-			req->state = DataCaptureState::Error;
-		}
-
-		//what to do if fails?
-		mDataResponse.try_enqueue(req);
-	}
 	mHasRunProcess = true;
+
+	//one capture at a time, it stays in this thread until it has something for the main thread
+	if (!mProcessCapture) {
+		if (!mDataRequest.try_dequeue(mProcessCapture)) {
+			return;
+		}
+		mProcessCaptureReturn = false;
+	}
+
+	if (!mProcessCaptureReturn) {
+		mProcessCaptureReturn = captureStep(*mProcessCapture, numRefs, refList);
+	}
+
+	//hand our reference over so the request is never freed in this thread.
+	//if the response queue is full the move doesn't happen: hold on and try again next callback
+	if (mProcessCaptureReturn) {
+		mDataResponse.try_enqueue(std::move(mProcessCapture));
+	}
+}
+
+//returns true when the request should go back to the main thread
+bool RunnerExternalDataHandler::captureStep(DataCaptureData& req, DataRefIndex numRefs, ConstRefList refList)
+{
+	for (DataRefIndex i = 0; i < numRefs; i++) {
+		auto ref = refList[i];
+		if (std::strcmp(ref->getMemoryId(), req.datarefId.c_str()) != 0) {
+			continue;
+		}
+		switch (req.state) {
+			case DataCaptureState::Read:
+				if (req.srcData == ref->getData() && req.sizeinbytes == ref->getSizeInBytes() && req.data.size() == req.sizeinbytes && req.datatype == ref->getType()) {
+					const size_t total = req.data.size();
+					const std::chrono::nanoseconds budget(mCaptureBudgetNanos.load(std::memory_order_relaxed));
+					const auto start = std::chrono::steady_clock::now();
+					size_t copied = 0;
+					do {
+						const size_t offset = req.bytesread;
+						const size_t read = std::min(DataCaptureBlockBytes, total - offset);
+						std::memcpy(req.data.data() + offset, ref->getData() + offset, read);
+						req.bytesread += read;
+						copied += read;
+					} while (req.bytesread < total && copied < DataCaptureMaxBytesPerCallback && (std::chrono::steady_clock::now() - start) < budget);
+					return req.bytesread >= total;
+				}
+				//data changed
+				req.state = DataCaptureState::GetInfo;
+				//INTENTIONAL drop into next case
+			case DataCaptureState::GetInfo:
+				req.sizeinbytes = ref->getSizeInBytes();
+				req.datatype = ref->getType();
+				req.srcData = ref->getData();
+				return true;
+			case DataCaptureState::Error:
+				return true;
+		}
+	}
+
+	//not found
+	req.state = DataCaptureState::Error;
+	return true;
 }
 
 void RunnerExternalDataHandler::requestLoad(const std::string& datarefId, const std::string& fileName)
@@ -579,11 +610,10 @@ void RunnerExternalDataHandler::requestLoad(const std::string& datarefId, const 
 
 void RunnerExternalDataHandler::capture(std::string datarefId, DataCaptureCallback callback) {
 	std::shared_ptr<DataCaptureData> req = std::make_shared<DataCaptureData>(datarefId);
-	if (mDataRequest.try_enqueue(req)) {
-		std::unique_lock<std::mutex> lock(mMutex);
-		mCallbacks[datarefId] = callback; //what if something already exists at this location?
-	} else {
-		//error, drop
+	req->callback = callback;
+	//main thread, so let the queue grow rather than drop a request
+	if (!mDataRequest.enqueue(req)) {
+		std::cerr << "failed to queue capture request for datarefid: " << datarefId << std::endl;
 	}
 }
 
@@ -621,12 +651,8 @@ void RunnerExternalDataHandler::processEvents(std::unordered_map<std::string, os
 					if (resp->bytesread >= resp->data.size()) {
 						cleanup = true;
 						if (resp->bytesread > 0) {
-							//do callback
-							std::unique_lock<std::mutex> lock(mMutex);
-							auto it = mCallbacks.find(resp->datarefId);
-							if (it != mCallbacks.end()) {
-								it->second(resp->datarefId, resp->datatype, std::move(resp->data));
-								mCallbacks.erase(it);
+							if (resp->callback) {
+								resp->callback(resp->datarefId, resp->datatype, std::move(resp->data));
 							}
 						}
 					}
@@ -634,7 +660,7 @@ void RunnerExternalDataHandler::processEvents(std::unordered_map<std::string, os
 					break;
 			}
 
-			if (!cleanup && !mDataRequest.try_enqueue(resp)) {
+			if (!cleanup && !mDataRequest.enqueue(resp)) {
 				std::cerr << "failed to write back request" << std::endl;
 				//drop
 			}

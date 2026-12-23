@@ -5,6 +5,8 @@
 
 #include <ossia/network/generic/generic_parameter.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <functional>
@@ -44,8 +46,9 @@ class RunnerExternalDataHandler : public RNBO::ExternalDataHandler, public std::
 		void handleMeta(const std::string& datarefId, const RNBO::Json& meta);
 
 		void capture(std::string datarefId, DataCaptureCallback callback);
-		//how may bytes to read per Read request
-		void chunkSize(size_t bytes) { mChunkBytes = bytes; }
+		//how long each process callback may spend copying data out for a capture, set from the main thread.
+		//a callback always copies at least one block, so a capture makes progress even at zero.
+		void captureBudget(std::chrono::nanoseconds perCallback) { mCaptureBudgetNanos.store(perCallback.count(), std::memory_order_relaxed); }
 
 		void processEvents(std::unordered_map<std::string, ossia::net::parameter_base *>& dataRefNodes);
 
@@ -58,8 +61,13 @@ class RunnerExternalDataHandler : public RNBO::ExternalDataHandler, public std::
 		std::shared_ptr<MapData> make_map(const std::string& datarefId, boost::optional<RNBO::Index> index = boost::none) const;
 
 		std::mutex mMutex;
-		std::unordered_map<std::string, DataCaptureCallback> mCallbacks;
-		size_t mChunkBytes = 256;
+		std::atomic<std::chrono::nanoseconds::rep> mCaptureBudgetNanos = 0;
+
+		//audio thread only: the capture being worked on. It stays here across process callbacks until
+		//it has something for the main thread, and until the response queue has taken it.
+		std::shared_ptr<DataCaptureData> mProcessCapture;
+		bool mProcessCaptureReturn = false;
+		bool captureStep(DataCaptureData& req, RNBO::DataRefIndex numRefs, RNBO::ConstRefList refList);
 
 		std::vector<std::shared_ptr<MapData>> mProcessMappings;
 		std::vector<std::weak_ptr<MapData>> mMappings;
