@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <utility>
 #include <chrono>
+#include <charconv>
+#include <span>
 #include <iterator>  // for std::back_inserter
 #include <algorithm>
 #include <libbase64.h>
@@ -11,6 +13,8 @@
 #include <regex>
 
 #include "Controller.h"
+#include "ListenerUdp.h"
+#include <boost/asio/ip/address_v4.hpp>
 #include "Config.h"
 #include "FileUtil.h"
 #include "Defines.h"
@@ -35,7 +39,6 @@
 #include <ossia/detail/config.hpp>
 
 #include <ossia/protocols/oscquery/oscquery_server_asio.hpp>
-#include <ossia/protocols/osc/osc_factory.hpp>
 
 #include <ossia/network/context.hpp>
 #include <ossia/network/local/local.hpp>
@@ -705,56 +708,71 @@ Controller::Controller(std::string server_name) {
 			n->set(ossia::net::description_attribute{}, "list of OSC listeners");
 		}
 
-		auto cmdBuilder = [](std::string method, const std::string& payload) -> std::string {
+		auto cmdBuilder = [](const std::string& method, const std::string& payload,
+		                     std::span<const ossia::value> filters = {}) -> std::string {
 			try {
-				//default ip to localhost, maybe override with message payload
-				std::string ip = "127.0.0.1";
-				int port = 0;
-				auto p = payload.find(":");
-				if (p != std::string::npos) {
-					ip =  payload.substr(0, p);
-					port = std::stoi(payload.substr(p + 1, std::string::npos));
-				} else {
-					port = std::stoi(payload);
-				}
-				RNBO::Json cmd = {
-					{"method", method},
-					{"id", "internal"},
-					{"params",
-						{
-							{"ip", ip},
-							{"port", port},
-						}
+				auto colon = payload.find(':');
+				auto ip = colon == std::string::npos ? "127.0.0.1" : payload.substr(0, colon);
+				auto first = payload.data() + (colon == std::string::npos ? 0 : colon + 1);
+				auto end = payload.data() + payload.size();
+				int port;
+				auto [ptr, ec] = std::from_chars(first, end, port);
+				if (ec != std::errc{} || ptr != end)
+					throw std::invalid_argument("expected [ip:]port");
+
+				RNBO::Json params = {{"ip", ip}, {"port", port}};
+				// Populate only the groups that have paths. An address alone
+				// preserves existing filters, and exclude alone starts from all.
+				std::string group = "include";
+				bool needsPath = false;
+				for (const auto& arg : filters) {
+					auto token = arg.target<std::string>();
+					if (!token)
+						throw std::invalid_argument("expected an OSC pattern or filter keyword");
+					if (*token == "include" || *token == "exclude") {
+						if (needsPath)
+							throw std::invalid_argument("empty listener filter group");
+						group = *token;
+						needsPath = true;
+					} else {
+						params[group].push_back(*token);
+						needsPath = false;
 					}
-				};
+				}
+				if (needsPath)
+					throw std::invalid_argument("empty listener filter group");
+
+				RNBO::Json cmd = {{"method", method}, {"id", "internal"}, {"params", std::move(params)}};
 				return cmd.dump();
-			} catch (...) {
+			} catch (const std::exception& e) {
+				std::cerr << "invalid " << method << " command: " << e.what() << std::endl;
+				return {};
 			}
-			std::cerr << "failed to make " + method + " command for " + payload << std::endl;
-			return {};
 		};
 
 		{
 			auto n = rep->create_child("add");
-			auto p = n->create_parameter(ossia::val_type::STRING);
+			auto p = n->create_parameter(ossia::val_type::LIST);
 			n->set(ossia::net::access_mode_attribute{}, ossia::access_mode::SET);
-			n->set(ossia::net::description_attribute{}, "add OSC UDP listener: \"[ip:]port\"");
+			n->set(ossia::net::description_attribute{},
+			       "add OSC UDP listener: [ip:]port [[include] path ...] [exclude path ...]");
 
 			p->add_callback([this, cmdBuilder](const ossia::value& v) {
-				std::string addr;
-				//address can be just a port or ip:port
-				//port can be int or string
-				if (v.get_type() == ossia::val_type::STRING) {
-					addr = v.get<std::string>();
-				} else if (v.get_type() == ossia::val_type::INT) {
-					addr = std::to_string(v.get<int>());
-				} else {
+				std::span<const ossia::value> args{&v, 1};
+				if (auto list = v.target<std::vector<ossia::value>>())
+					args = *list;
+				if (args.empty())
 					return;
-				}
-				auto cmd = cmdBuilder("listener_add", addr);
-				if (cmd.size()) {
+				std::string addr;
+				if (auto text = args.front().target<std::string>())
+					addr = *text;
+				else if (auto port = args.front().target<int>())
+					addr = std::to_string(*port);
+				else
+					return;
+				auto cmd = cmdBuilder("listener_add", addr, args.subspan(1));
+				if (!cmd.empty())
 					mCommandQueue.push(cmd);
-				}
 			});
 		}
 
@@ -915,7 +933,9 @@ Controller::Controller(std::string server_name) {
 			"patcherstore",
 			"patcherfilestore",
 			"devicereload",
-			"indexedpresets"
+			"indexedpresets",
+			"listener_info",
+			"listener_add-filters"
 		};
 
 		auto n = info->create_child("supported_cmds");
@@ -3077,6 +3097,12 @@ bool Controller::processEvents() {
 			return true;
 		}
 
+		if (now >= mNextListenerErrorCheck) {
+			mNextListenerErrorCheck = now + std::chrono::seconds(1);
+			for (auto& [key, listener] : mListenerProtocol)
+				listener->sendErrors().report(std::cerr, key, now);
+		}
+
 		processCommands();
 
 		auto handleConnectionChange = [this](ConnectionChange) {
@@ -4717,104 +4743,93 @@ void Controller::registerCommands() {
 			}
 	});
 
-	auto validateListenerCmd = [this](const std::string& id, const RNBO::Json& params, std::pair<std::string, uint16_t>& key) -> bool {
-		if (!params.is_object() || !params.contains("ip") || !params.contains("port")) {
-			reportCommandError(id, static_cast<unsigned int>(FileCommandError::InvalidRequestObject), "request object invalid");
-			return false;
+	auto listenerCommand = [this](const std::string& method, const std::string& id, const RNBO::Json& params) {
+		if (!params.contains("ip") || !params["ip"].is_string() ||
+			!params.contains("port") || !params["port"].is_number_integer() ||
+			params["port"] < 1 || params["port"] > 65535) {
+			reportCommandError(id, static_cast<unsigned int>(FileCommandError::InvalidRequestObject), "expected IP and integer port 1-65535");
+			return;
 		}
-		auto ip = params["ip"].get<std::string>();
-		auto port = static_cast<uint16_t>(params["port"].get<int>());
-		key = std::make_pair(ip, port);
-
-		//protect against feedback
-		if (ip == "127.0.0.1" && (port == oscquery_osc_port || port == oscquery_ws_port)) {
-			reportCommandError(id, static_cast<unsigned int>(ListenerCommandStatus::Failed), "feedback detected");
-			return false;
-		}
-
+		DB::Listener listener{params["ip"].get<std::string>(), params["port"].get<int>(), std::nullopt};
+		if (listener.ip == "localhost") listener.ip = "127.0.0.1";
+		const auto key = listener.key();
+		RNBO::Json result = {
+			{"code", static_cast<unsigned int>(ListenerCommandStatus::Completed)},
+			{"progress", 100}
+		};
 		reportCommandResult(id, {
 			{"code", static_cast<unsigned int>(ListenerCommandStatus::Received)},
-			{"message", "received"},
-			{"progress", 1}
+			{"message", "received"}, {"progress", 1}
 		});
-		return true;
-
-	};
-
-	mCommandHandlers.insert({
-			"listener_add",
-			[this, validateListenerCmd](const std::string& method, const std::string& id, const RNBO::Json& params) {
-				std::pair<std::string, uint16_t> key;
-				if (!validateListenerCmd(id, params, key))
-					return;
-
-				if (!mDB->listenerExists(key.first, key.second)) {
-					try {
-						std::lock_guard<std::mutex> guard(mOssiaContextMutex);
-						listenersAddProtocol(key.first, key.second);
-						mDB->listenersAdd(key.first, key.second);
-					} catch (const std::exception&) {
-						reportCommandError(id, static_cast<unsigned int>(ListenerCommandStatus::Failed), "failed add listener for ip: " + key.first + " and port: " + std::to_string(key.second));
-						return;
-					}
-				}
-				updateListenersList();
-				reportCommandResult(id, {
-					{"code", static_cast<unsigned int>(ListenerCommandStatus::Completed)},
-					{"message", "created"},
-					{"progress", 100}
-				});
-			}
-	});
-	mCommandHandlers.insert({
-			"listener_del",
-			[this, validateListenerCmd](const std::string& method, const std::string& id, const RNBO::Json& params) {
-				std::pair<std::string, uint16_t> key;
-				if (!validateListenerCmd(id, params, key))
-					return;
-
-				if (mDB->listenersDel(key.first, key.second)) {
-					std::string lookup = key.first + ":" + std::to_string(key.second);
-					std::lock_guard<std::mutex> guard(mOssiaContextMutex);
-					auto it = mListenerProtocol.find(lookup);
-					if (it == mListenerProtocol.end()) {
-						std::string msg = "failed to find listener protocol for key " + lookup;
-						throw std::runtime_error(msg);
-					}
-					for (auto& p: mProtocol->get_protocols()) {
-						if (it->second == reinterpret_cast<std::uintptr_t>(p.get())) {
-							mProtocol->stop_expose_to(*p);
-							break;
-						}
-					}
+		try {
+			if (method == "listener_del") {
+				std::lock_guard<std::mutex> guard(mOssiaContextMutex);
+				mDB->listenersDel(listener.ip, listener.port);
+				auto it = mListenerProtocol.find(key);
+				if (it != mListenerProtocol.end()) {
+					mProtocol->stop_expose_to(*it->second);
 					mListenerProtocol.erase(it);
-					updateListenersList();
 				}
-				reportCommandResult(id, {
-					{"code", static_cast<unsigned int>(ListenerCommandStatus::Completed)},
-					{"message", "deleted"},
-					{"progress", 100}
+				result["message"] = "deleted";
+			} else {
+				auto rows = mDB->listeners();
+				auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+					return row.ip == listener.ip && row.port == listener.port;
 				});
+				if (method == "listener_info") {
+					if (found == rows.end()) throw std::runtime_error("unknown listener");
+					result["ip"] = listener.ip;
+					result["port"] = listener.port;
+					auto active = mListenerProtocol.find(key);
+					result["active"] = active != mListenerProtocol.end();
+					result["send_failures"] = active == mListenerProtocol.end() ? 0 : active->second->sendErrors().sendFailures();
+					result["filters"] = found->filters ? RNBO::Json::parse(*found->filters, nullptr, false) : RNBO::Json::object();
+					if (result["filters"].is_discarded()) result["filters"] = nullptr;
+					reportCommandResult(id, result);
+					return;
+				}
+				bool replace = params.contains("include") || params.contains("exclude");
+				if (replace) {
+					RNBO::Json rules = RNBO::Json::object();
+					for (auto field : {"include", "exclude"})
+						if (params.contains(field)) rules[field] = params[field];
+					listener.filters = rules.dump();
+				} else if (found != rows.end()) {
+					listener.filters = found->filters;
+				}
+				if (replace || !mListenerProtocol.contains(key))
+					installListener(listener, replace || found == rows.end());
+				result["message"] = "created";
 			}
-	});
+		} catch (const std::exception& e) {
+			reportCommandError(id, static_cast<unsigned int>(ListenerCommandStatus::Failed), e.what());
+			return;
+		}
+		updateListenersList();
+		reportCommandResult(id, result);
+	};
+	for (auto name : {"listener_add", "listener_del", "listener_info"})
+		mCommandHandlers.emplace(name, listenerCommand);
+
 	mCommandHandlers.insert({
 			"listener_clear",
-			[this, validateListenerCmd](const std::string& method, const std::string& id, const RNBO::Json& params) {
-				std::pair<std::string, uint16_t> key;
-				if (!validateListenerCmd(id, params, key))
+			[this](const std::string&, const std::string& id, const RNBO::Json& params) {
+				// Preserve the original command shape, including the 0:0 sentinel.
+				if (!params.contains("ip") || !params["ip"].is_string() ||
+					!params.contains("port") || !params["port"].is_number_integer() ||
+					params["port"] < 0 || params["port"] > 65535 ||
+					(params["ip"] == "127.0.0.1" && (params["port"] == oscquery_osc_port || params["port"] == oscquery_ws_port))) {
+					reportCommandError(id, static_cast<unsigned int>(FileCommandError::InvalidRequestObject), "request object invalid");
 					return;
-
+				}
+				reportCommandResult(id, {
+					{"code", static_cast<unsigned int>(ListenerCommandStatus::Received)},
+					{"message", "received"}, {"progress", 1}
+				});
 				std::lock_guard<std::mutex> guard(mOssiaContextMutex);
 				mDB->listenersClear();
-
-				for (auto it: mListenerProtocol) {
-					for (auto& p: mProtocol->get_protocols()) {
-						if (it.second == reinterpret_cast<std::uintptr_t>(p.get())) {
-							mProtocol->stop_expose_to(*p);
-							break;
-						}
-					}
-				}
+				for (const auto& it : mListenerProtocol)
+					mProtocol->stop_expose_to(*it.second);
 				mListenerProtocol.clear();
 
 				updateListenersList();
@@ -5210,42 +5225,59 @@ void Controller::updateDatafileStats() {
 
 void Controller::updateListenersList() {
 	std::vector<ossia::value> l;
-	mDB->listeners([&l](const std::string& ip, uint16_t port) {
-		l.push_back(ip + ":" + std::to_string(port));
-	});
-	mListenersListParam->push_value(l);
+	for (const auto& row : mDB->listeners())
+		l.emplace_back(row.key());
+	mListenersListParam->push_value(std::move(l));
 }
 
 void Controller::restoreListeners() {
-	mDB->listeners([this](const std::string& ip, uint16_t port) {
-			try {
-				listenersAddProtocol(ip, port);
-			} catch (...) {
-				std::cerr << "error adding listener ip: " << ip << " port: " << std::to_string(port) << std::endl;
-			}
-	});
+	for (const auto& row : mDB->listeners()) {
+		try {
+			installListener(row, false);
+		} catch (const std::exception& e) {
+			std::cerr << "inactive OSC listener " << row.key() << ": " << e.what() << std::endl;
+		}
+	}
 	updateListenersList();
 }
 
-void Controller::listenersAddProtocol(const std::string& ip, uint16_t port) {
-	using conf = ossia::net::osc_protocol_configuration;
-	auto protocol = ossia::net::make_osc_protocol(
-			mOssiaContext,
-			{
-				.mode = conf::HOST,
-				.version = conf::OSC1_1,
-				.framing = conf::SLIP, //gcc doesn't like the default members, so we specify this even though it is a default
-				.transport = ossia::net::udp_configuration {{
-					.local = std::nullopt,
-					.remote = ossia::net::send_socket_configuration {{ip, port}}
-				}}
-			}
-		);
+void Controller::installListener(const DB::Listener& listener, bool persist) {
+	auto ip = listener.ip == "localhost" ? "127.0.0.1" : listener.ip;
+	if (ip.find('\0') != ip.npos || listener.port < 1 || listener.port > 65535)
+		throw std::invalid_argument("invalid OSC destination");
+	auto address = boost::asio::ip::make_address_v4(ip);
+	auto port = static_cast<uint16_t>(listener.port);
+	if ((address.is_loopback() || address.is_unspecified()) &&
+		(port == oscquery_osc_port || port == oscquery_ws_port))
+		throw std::invalid_argument("feedback detected");
 
-	//keep track
-	std::string key = ip + ":" + std::to_string(port);
-	mListenerProtocol.insert({key, reinterpret_cast<std::uintptr_t>(protocol.get())});
-	mProtocol->expose_to(std::move(protocol));
+	auto rules = std::make_shared<ListenerFilter>(listener.filters ?
+		RNBO::Json::parse(*listener.filters) : RNBO::Json::object());
+	const auto key = listener.key();
+	std::lock_guard<std::mutex> guard(mOssiaContextMutex);
+	auto existing = mListenerProtocol.find(key);
+	if (existing != mListenerProtocol.end()) {
+		if (persist) mDB->listenersSave(listener);
+		existing->second->publish(std::move(rules));
+		return;
+	}
+
+	auto wrapper = listener_udp::make(mOssiaContext, ip, port);
+	auto* pending = wrapper.get();
+	auto entry = mListenerProtocol.emplace(key, pending).first;
+	try {
+		mProtocol->expose_to(std::move(wrapper));
+		try {
+			if (persist) mDB->listenersSave(listener);
+		} catch (...) {
+			mProtocol->stop_expose_to(*pending);
+			throw;
+		}
+		pending->publish(std::move(rules));
+	} catch (...) {
+		mListenerProtocol.erase(entry);
+		throw;
+	}
 }
 
 void Controller::handleProgramChange(ProgramChange p) {

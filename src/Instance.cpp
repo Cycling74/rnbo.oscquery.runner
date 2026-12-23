@@ -19,6 +19,7 @@
 #include "Config.h"
 #include "FileUtil.h"
 #include "Instance.h"
+#include "MidiOutput.h"
 #include "JackAudio.h"
 #include "PatcherFactory.h"
 #include "DataHandler.h"
@@ -1769,12 +1770,7 @@ void Instance::handleOutportMessage(RNBO::MessageEvent e) {
 //from RNBO, report via OSCQuery
 void Instance::handleMidiCallback(RNBO::MidiEvent e) {
 	if (mMIDIOutParam) {
-		auto in = e.getData();
-		std::vector<ossia::value> bytes;
-		for (int i = 0; i < e.getLength(); i++) {
-			bytes.push_back(ossia::value(static_cast<int>(in[i])));
-		}
-		mMIDIOutParam->push_value(bytes);
+		mMIDIOutParam->push_value(runner::midiOutput(e.getData(), e.getLength()));
 	}
 }
 

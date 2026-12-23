@@ -6,6 +6,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/optional.hpp>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include <unordered_map>
 
@@ -324,12 +325,16 @@ class DB {
 				const std::string& srcSetName,
 				const std::string& dstSetName);
 
-		bool listenerExists(const std::string& ip, uint16_t port);
-		//returns true if anything happened
-		bool listenersAdd(const std::string& ip, uint16_t port);
+		struct Listener {
+			std::string ip;
+			int port;
+			std::optional<std::string> filters;
+			std::string key() const { return ip + ":" + std::to_string(port); }
+		};
+		void listenersSave(const Listener& listener);
 		bool listenersDel(const std::string& ip, uint16_t port);
 		void listenersClear();
-		void listeners(std::function<void(const std::string& ip, uint16_t port)> func);
+		std::vector<Listener> listeners();
 
 	private:
 		SQLite::Database mDB;
