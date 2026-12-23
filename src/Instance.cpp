@@ -39,7 +39,6 @@ namespace {
 	static const std::string last_preset_key = "preset_last";
 	static const std::string preset_midi_channel_key = "preset_midi_channel";
 
-	const size_t dataCaptureBufferSizeMul = 4; //multiplier for how much data we transfer in a chunk when getting data from a buffer
 
 	//recursively get values, if we can
 	boost::optional<ossia::value> get_value(const RNBO::Json& meta) {
@@ -214,7 +213,6 @@ Instance::Instance(
 		}
 
 		mDataHandler = std::make_shared<RunnerExternalDataHandler>(ids, datarefConfig);
-		mDataHandler->chunkSize(mAudio->bufferSize() * sizeof(float) * dataCaptureBufferSizeMul);
 		mCore->setExternalDataHandler(mDataHandler.get());
 	}
 
@@ -1148,6 +1146,7 @@ void Instance::processEvents() {
 	}
 	mAudio->processEvents();
 	if (mDataHandler && active) {
+		mDataHandler->captureBudget(mAudio->spareProcessTime());
 		mDataHandler->processEvents(mDataRefNodes);
 	}
 

@@ -256,6 +256,11 @@ namespace {
 		return 0;
 	}
 
+	static int processJackInstanceXRun(void * arg) {
+		reinterpret_cast<InstanceAudioJack *>(arg)->xrun();
+		return 0;
+	}
+
 	static void jackPortRegistration(jack_port_id_t id, int reg, void *arg) {
 		reinterpret_cast<InstanceAudioJack *>(arg)->jackPortRegistration(id, reg);
 	}
@@ -3634,6 +3639,7 @@ InstanceAudioJack::InstanceAudioJack(
 		throw new std::runtime_error("couldn't create jack client");
 
 	jack_set_process_callback(mJackClient, processJackInstance, this);
+	jack_set_xrun_callback(mJackClient, processJackInstanceXRun, this);
 
 	//setup queues, these might come from different threads?
 	mPortQueue = RNBO::make_unique<moodycamel::ReaderWriterQueue<std::pair<jack_port_id_t, bool>, 32>>(32);
@@ -4043,6 +4049,39 @@ void InstanceAudioJack::processEvents() {
 			mProgramChangeCallback(c);
 		}
 	}
+}
+
+void InstanceAudioJack::xrun() {
+	mXRunCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+//main thread only
+std::chrono::nanoseconds InstanceAudioJack::spareProcessTime() {
+	//the share of the period's unused time we let non-DSP work take
+	const double headroomShare = 0.1;
+	//how long to stay at zero after an xrun
+	const auto xrunBackoff = std::chrono::seconds(2);
+
+	const auto zero = std::chrono::nanoseconds::zero();
+	if (!mActivated) {
+		return zero;
+	}
+
+	const auto now = steady_clock::now();
+	const auto xruns = mXRunCount.load(std::memory_order_relaxed);
+	if (xruns != mXRunCountLast) {
+		mXRunCountLast = xruns;
+		mSpareBackoffUntil = now + xrunBackoff;
+	}
+	if (now < mSpareBackoffUntil) {
+		return zero;
+	}
+
+	//jack_cpu_load is a smoothed percentage for the whole graph, so it lags: the xrun backoff
+	//above is what reacts to a spike
+	const double load = std::clamp(static_cast<double>(jack_cpu_load(mJackClient)) / 100.0, 0.0, 1.0);
+	const double periodNanos = static_cast<double>(mBufferSize) * mFrameMillis * 1.0e6;
+	return std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(periodNanos * (1.0 - load) * headroomShare));
 }
 
 void InstanceAudioJack::stopAutoConnect() {
